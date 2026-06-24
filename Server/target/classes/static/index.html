@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tongping Viewer</title>
+  <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Arial, sans-serif; background: #101418; color: #eef3f8; }
+    header { min-height: 56px; display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #182028; border-bottom: 1px solid #2b3540; }
+    main { display: grid; grid-template-columns: 320px minmax(0, 1fr); min-height: calc(100vh - 57px); }
+    aside { padding: 16px; border-right: 1px solid #2b3540; background: #141b22; overflow-y: auto; }
+    section { display: flex; align-items: center; justify-content: center; min-width: 0; padding: 16px; }
+    input, button { width: 100%; min-height: 36px; margin: 6px 0; }
+    input { padding: 0 10px; background: #0d1217; color: #eef3f8; border: 1px solid #394653; border-radius: 4px; }
+    button { cursor: pointer; background: #2d7ff9; color: white; border: 0; border-radius: 4px; }
+    button.secondary { background: #35404b; }
+    button.danger { background: #c53939; }
+    video { width: 100%; height: calc(100vh - 90px); object-fit: contain; background: #000; }
+    audio { display: none; }
+    .item { padding: 10px; border: 1px solid #2b3540; margin: 8px 0; border-radius: 6px; word-break: break-all; }
+    .muted { color: #9aa8b5; font-size: 12px; }
+    @media (max-width: 760px) {
+      main { grid-template-columns: 1fr; }
+      aside { border-right: 0; border-bottom: 1px solid #2b3540; }
+      video { height: 55vh; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>Tongping Viewer</strong>
+    <span id="status" class="muted">未连接</span>
+  </header>
+  <main>
+    <aside>
+      <label for="sessionId">会话 ID</label>
+      <input id="sessionId" placeholder="选择或输入投屏会话 ID">
+      <button type="button" onclick="refreshSessions()">刷新会话</button>
+      <button type="button" onclick="join()">开始观看</button>
+      <button type="button" class="secondary" onclick="leave()">断开观看</button>
+      <button type="button" class="secondary" onclick="requestFullscreen()">全屏</button>
+      <button type="button" class="secondary" onclick="sendCommand('MUTE_AUDIO')">静音设备</button>
+      <button type="button" class="secondary" onclick="sendCommand('UNMUTE_AUDIO')">恢复声音</button>
+      <button type="button" class="danger" onclick="sendCommand('STOP_CAST')">停止投屏</button>
+      <div id="sessions"></div>
+    </aside>
+    <section>
+      <video id="video" autoplay playsinline controls></video>
+      <audio id="audio" autoplay></audio>
+    </section>
+  </main>
+
+  <script>
+    const apiBase = location.origin;
+    const statusElement = document.getElementById('status');
+    const videoElement = document.getElementById('video');
+    const audioElement = document.getElementById('audio');
+    let room;
+
+    function setStatus(text) {
+      statusElement.textContent = text;
+    }
+
+    async function refreshSessions() {
+      try {
+        const res = await fetch(`${apiBase}/api/cast/sessions`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const sessions = await res.json();
+        document.getElementById('sessions').innerHTML = sessions.length
+          ? sessions.map(s => `
+              <div class="item">
+                <div>${s.sessionId}</div>
+                <div class="muted">${s.deviceId} / ${s.status}</div>
+                <button type="button" onclick="selectSession('${s.sessionId}')">选择</button>
+              </div>
+            `).join('')
+          : '<div class="muted">暂无投屏会话</div>';
+      } catch (error) {
+        setStatus(`刷新失败：${error.message}`);
+      }
+    }
+
+    function selectSession(id) {
+      document.getElementById('sessionId').value = id;
+    }
+
+    async function join() {
+      const sessionId = document.getElementById('sessionId').value.trim();
+      if (!sessionId) {
+        setStatus('请先选择会话');
+        return;
+      }
+
+      await leave();
+      setStatus('正在连接');
+
+      try {
+        const res = await fetch(`${apiBase}/api/viewer/join`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId,
+            viewerId: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`
+          })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const auth = await res.json();
+
+        room = new LivekitClient.Room({
+          adaptiveStream: true,
+          dynacast: true
+        });
+        room
+          .on(LivekitClient.RoomEvent.TrackSubscribed, attachTrack)
+          .on(LivekitClient.RoomEvent.TrackUnsubscribed, detachTrack)
+          .on(LivekitClient.RoomEvent.Reconnecting, () => setStatus('正在重连'))
+          .on(LivekitClient.RoomEvent.Reconnected, () => setStatus(`已连接：${auth.roomName}`))
+          .on(LivekitClient.RoomEvent.Disconnected, () => setStatus('已断开'));
+
+        await room.connect(auth.liveKitUrl, auth.viewerToken);
+        setStatus(`已连接：${auth.roomName}`);
+      } catch (error) {
+        setStatus(`连接失败：${error.message}`);
+        await leave();
+      }
+    }
+
+    function attachTrack(track) {
+      if (track.kind === LivekitClient.Track.Kind.Video) {
+        track.attach(videoElement);
+      } else if (track.kind === LivekitClient.Track.Kind.Audio) {
+        track.attach(audioElement);
+        audioElement.play().catch(() => setStatus('点击页面后允许音频播放'));
+      }
+    }
+
+    function detachTrack(track) {
+      track.detach();
+    }
+
+    async function leave() {
+      if (room) {
+        await room.disconnect();
+        room = undefined;
+      }
+      videoElement.srcObject = null;
+      audioElement.srcObject = null;
+    }
+
+    function requestFullscreen() {
+      if (videoElement.requestFullscreen) {
+        videoElement.requestFullscreen();
+      }
+    }
+
+    async function sendCommand(type) {
+      const sessionId = document.getElementById('sessionId').value.trim();
+      if (!sessionId) {
+        setStatus('请先选择会话');
+        return;
+      }
+      try {
+        const res = await fetch(`${apiBase}/api/control/sessions/${sessionId}/commands`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ type })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const command = await res.json();
+        setStatus(`控制命令已发送：${command.type}`);
+      } catch (error) {
+        setStatus(`控制失败：${error.message}`);
+      }
+    }
+
+    window.addEventListener('beforeunload', leave);
+    refreshSessions();
+  </script>
+</body>
+</html>
